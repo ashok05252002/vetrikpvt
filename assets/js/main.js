@@ -286,17 +286,6 @@
       if (h.counter) h.counter.textContent = String(Math.min(h.total, Math.floor(p * h.total * 0.999) + 1)).padStart(2, "0");
     });
 
-    // stacking cards
-    stackItems.forEach((el, i) => {
-      const next = stackItems[i + 1];
-      if (!next) return;
-      const nr = next.getBoundingClientRect();
-      const stickTop = parseFloat(getComputedStyle(next).top) || 0;
-      const p = clamp(1 - (nr.top - stickTop) / (vh * 0.8));
-      el.style.transform = `scale(${lerp(1, 0.94, p)})`;
-      el.style.filter = `brightness(${lerp(1, 0.93, p)})`;
-    });
-
     // process timeline
     processes.forEach(({ el, line, steps }) => {
       const r = el.getBoundingClientRect();
@@ -472,6 +461,171 @@
       });
     });
   });
+
+  /* ---------- Product tour (billing page): tabs that auto-advance while visible ---------- */
+  $$("[data-tour]").forEach((tour) => {
+    const tabs = $$("[data-tour-tab]", tour);
+    const screens = $$(".tour__screen", tour);
+    const title = $("[data-tour-title]", tour);
+    const tabList = $(".tour__tabs", tour);
+    const stage = $(".tour__stage", tour);
+    const ms = 6000;
+    let idx = 0;
+    let visible = false;
+    let timer = null;
+    tour.style.setProperty("--tour-ms", ms + "ms");
+
+    const show = (n, focus) => {
+      idx = (n + tabs.length) % tabs.length;
+      tabs.forEach((t, i) => {
+        const on = i === idx;
+        t.classList.toggle("is-active", on);
+        t.setAttribute("aria-selected", String(on));
+        t.tabIndex = on ? 0 : -1;
+        const bar = $(".tour__bar i", t);
+        if (bar && on) { bar.style.animation = "none"; void bar.offsetWidth; bar.style.animation = ""; }
+      });
+      screens.forEach((sc, i) => {
+        const on = i === idx;
+        sc.classList.toggle("is-active", on);
+        sc.hidden = !on;
+      });
+      if (title) title.textContent = screens[idx].dataset.title;
+      if (tabList.scrollWidth > tabList.clientWidth) {
+        tabList.scrollTo({ left: tabs[idx].offsetLeft - 8, behavior: reduced ? "auto" : "smooth" });
+      }
+      if (focus) tabs[idx].focus();
+    };
+    const stop = () => { clearTimeout(timer); timer = null; };
+    const play = () => {
+      stop();
+      if (reduced || !visible || tour.classList.contains("is-paused")) return;
+      timer = setTimeout(() => { show(idx + 1); play(); }, ms);
+    };
+
+    tabs.forEach((t, i) => t.addEventListener("click", () => { show(i); play(); }));
+    tabList.addEventListener("keydown", (e) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      show(idx + step, true);
+      play();
+    });
+    stage.addEventListener("pointerenter", (e) => {
+      if (e.pointerType !== "mouse") return;
+      tour.classList.add("is-paused"); stop();
+    });
+    stage.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "mouse") return;
+      tour.classList.toggle("is-paused", false); show(idx); play();
+    });
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver((entries) => {
+        visible = entries[0].isIntersecting;
+        if (visible) { show(idx); play(); } else stop();
+      }, { threshold: 0.35 }).observe(tour);
+    }
+    if (reduced) tour.classList.add("is-paused");
+  });
+
+  /* ---------- Heading mask reveal ---------- */
+  const heads = $$(".h-display, .h1, .h2").filter((h) => !h.closest("[data-reveal], .cta, .hscroll__head") && !h.hasAttribute("data-reveal"));
+  if ("IntersectionObserver" in window && !reduced) {
+    // a fully masked element counts as invisible, so watch its parent instead
+    const owners = new Map();
+    const hio = new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (!en.isIntersecting) return;
+        (owners.get(en.target) || []).forEach((h) => h.classList.add("is-in"));
+        hio.unobserve(en.target);
+      });
+    }, { threshold: 0, rootMargin: "0px 0px -12% 0px" });
+    heads.forEach((h) => {
+      h.classList.add("rv-head");
+      const par = h.parentElement;
+      if (!owners.has(par)) { owners.set(par, []); hio.observe(par); }
+      owners.get(par).push(h);
+    });
+  }
+
+  /* ---------- Hero: a bill that builds itself ---------- */
+  const bill = $("[data-bill]");
+  if (bill) {
+    const rows = $$(".bill-demo__items li", bill);
+    const totalEl = $("[data-bill-total]", bill);
+    const card = $("[data-bill-card]", bill);
+    const fmt = (n) => Math.round(n).toLocaleString("en-IN");
+    const finalTotal = rows.reduce((a, r) => a + (+$("[data-amt]", r).dataset.amt), 0);
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    let visible = false, running = false, shown = 0;
+
+    const countTo = (from, to, ms) => new Promise((res) => {
+      const t0 = performance.now();
+      const step = (t) => {
+        const p = Math.min(1, (t - t0) / ms);
+        totalEl.textContent = fmt(from + (to - from) * (1 - Math.pow(1 - p, 3)));
+        p < 1 ? requestAnimationFrame(step) : res();
+      };
+      requestAnimationFrame(step);
+    });
+    const setStatus = (t) => { $("[data-bill-status]", bill).textContent = t; };
+
+    const reset = () => {
+      bill.classList.add("is-reset");
+      bill.classList.remove("is-paying", "is-paid", "is-synced");
+      rows.forEach((r) => r.classList.remove("is-on", "is-new"));
+      totalEl.textContent = "0"; shown = 0; setStatus("Billing");
+    };
+
+    const loop = async () => {
+      if (running) return;
+      running = true;
+      while (visible) {
+        reset();
+        await wait(700);
+        bill.classList.remove("is-reset");
+        for (const r of rows) {
+          if (!visible) break;
+          r.classList.add("is-on", "is-new");
+          const amt = +$("[data-amt]", r).dataset.amt;
+          await countTo(shown, shown + amt, 500);
+          shown += amt;
+          setTimeout(() => r.classList.remove("is-new"), 500);
+          await wait(250);
+        }
+        if (!visible) break;
+        await wait(400);
+        bill.classList.add("is-paying"); setStatus("UPI · waiting");
+        await wait(1100);
+        bill.classList.add("is-paid"); setStatus("Paid");
+        await wait(500);
+        bill.classList.add("is-synced");
+        await wait(4800);
+      }
+      running = false;
+    };
+
+    if (reduced || !("IntersectionObserver" in window)) {
+      rows.forEach((r) => r.classList.add("is-on"));
+      totalEl.textContent = fmt(finalTotal);
+      bill.classList.add("is-paying", "is-paid", "is-synced"); setStatus("Paid");
+    } else {
+      new IntersectionObserver((entries) => {
+        visible = entries[0].isIntersecting;
+        if (visible) loop();
+      }, { threshold: 0.3 }).observe(bill);
+
+      // gentle tilt toward the pointer
+      if (window.matchMedia("(hover: hover)").matches) {
+        bill.addEventListener("pointermove", (e) => {
+          const r = bill.getBoundingClientRect();
+          const x = (e.clientX - r.left) / r.width - 0.5, y = (e.clientY - r.top) / r.height - 0.5;
+          card.style.transform = `rotateY(${x * 8}deg) rotateX(${-y * 8}deg)`;
+        });
+        bill.addEventListener("pointerleave", () => { card.style.transform = ""; });
+      }
+    }
+  }
 
   /* ---------- Footer year ---------- */
   $$("[data-year]").forEach((el) => { el.textContent = new Date().getFullYear(); });
